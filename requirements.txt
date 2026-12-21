@@ -1,0 +1,12 @@
+# Pinned for FLUX.2 [klein] 4B on Kaggle (2x T4). torch is NOT pinned on purpose:
+# use the CUDA build preinstalled in the Kaggle image (reinstalling torch is the
+# most common way to break CUDA there). Needs Python >= 3.11 and torch >= 2.6.
+#
+# Flux2KleinPipeline first shipped in diffusers 0.37.0; a git install is no longer needed.
+diffusers==0.43.0
+transformers==5.27.1
+accelerate==1.16.0
+safetensors==0.8.0
+# int8 weight quantization (--int8). torchao's C++ kernels need torch >= 2.11;
+# the int8 configs used here are pure Python + torch.compile and work without them.
+torchao==0.18.0
