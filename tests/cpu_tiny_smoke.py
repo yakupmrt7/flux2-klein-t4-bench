@@ -74,6 +74,24 @@ def check_truncation(pipe):
     print("[test] truncation: output identical with 3/4 layers")
 
 
+def check_int8_fp16():
+    """Regression test: torchao's per-row int8 overflowed fp16 (NaN images on the T4 sweep)."""
+    torch.manual_seed(0)
+    lin = torch.nn.Linear(1024, 512, bias=True)
+    torch.nn.init.normal_(lin.weight, std=0.02)
+    lin = lin.half()
+    x = (torch.randn(64, 1024) * 30).half()  # true outputs are only ~1e2, far from fp16's 65504
+    ref = torch.nn.functional.linear(x.float(), lin.weight.float(), lin.bias.float())
+    for mode in ("weight-only", "dynamic"):
+        m = torch.nn.Sequential(copy.deepcopy(lin))
+        bench.int8_quantize(m, mode)
+        with torch.no_grad():
+            y = m(x)
+        err = ((y.float() - ref).norm() / ref.norm()).item()
+        assert y.dtype == torch.float16 and torch.isfinite(y).all() and err < 0.03, (mode, err)
+        print(f"[test] int8 {mode} in fp16: finite, rel err {err:.4f}")
+
+
 def run(model_dir, out, *extra):
     argv = ["--model-id", str(model_dir), "--placement", "cpu", "--dtype", "fp32", "--resolution", "32",
             "--max-seq-len", "32", "--warmup", "1", "--runs", "3", "--num-prompts", "2", "--out", str(out), *extra]
@@ -93,6 +111,7 @@ def main():
         pipe = build_tiny(tmp / "tiny-distilled", distilled=True)
         build_tiny(tmp / "tiny-base", distilled=False)
         check_truncation(pipe)
+        check_int8_fp16()
         run(tmp / "tiny-distilled", tmp / "results", "--steps", "2")
         run(tmp / "tiny-distilled", tmp / "results", "--steps", "2", "--te-truncate")
         run(tmp / "tiny-distilled", tmp / "results", "--steps", "2", "--int8", "all")

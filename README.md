@@ -82,12 +82,51 @@ Prompts 0 to 4 with seeds 0 to 4 (see `PROMPTS` in `bench.py`), downscaled.
 
 ### Optimization sweep (distilled, 4 steps, 1024²)
 
-Run `kaggle_sweep.ipynb` (or `python sweep.py --out results`). Results are pending and will be added here.
-Speedup is measured against the fp16 split baseline, and PSNR compares each image with the baseline image for the same prompt and seed.
+Produced by `kaggle_sweep.ipynb`, which runs `python sweep.py`. All 12 configs ran in one Kaggle session, so they
+are comparable with each other. That session's baseline was 10.07 s, against 11.33 s in the baseline session above;
+the difference comes from T4-to-T4 variation. Speedup is the ratio of median total latency to the fp16 split
+baseline. PSNR compares each image with the baseline image for the same prompt and seed; values above ~40 dB are
+visually identical. Peak memory is allocated memory.
 
-| Config | Total (median) | Speedup | PSNR vs fp16 | Peak cuda:0 / cuda:1 | Notes |
-|---|---|---|---|---|---|
-| baseline (split, fp16) | 11.33 s | 1.00x | reference | 9.78 / 7.74 GiB | |
+| Config | Total (median) | Total (p90) | Speedup | PSNR vs fp16 | Peak cuda:0 / cuda:1 | 1st warm-up | Notes |
+|---|---|---|---|---|---|---|---|
+| baseline (split, fp16) | 10.07 s | 10.36 s | 1.00x | reference | 9.78 / 7.74 GiB | 12.4 s | |
+| `--te-truncate` | 10.05 s | 10.30 s | 1.00x | identical | 9.78 / **6.10** GiB | 12.6 s | text 0.29 → 0.23 s; frees 1.64 GiB |
+| `--compile regional` | **9.16 s** | 9.46 s | **1.10x** | 47.8 dB | 9.78 / 7.74 GiB | 27.7 s | denoise 8.92 → 8.01 s; ~18 s one-off compile |
+| `--compile regional --compile-mode max-autotune-no-cudagraphs` | 9.09 s | 9.36 s | 1.11x | 48.9 dB | 9.78 / 7.74 GiB | 49.0 s | same speed as default mode, about twice the compile time |
+| `--placement offload` (1 GPU) | 25.84 s | 26.88 s | 0.39x | identical | 7.97 / – GiB | 32.0 s | text 2.5 s and denoise 22.4 s, mostly PCIe weight swaps |
+| `--placement single` fp16 (1 GPU) | OOM | | | | 14.38 GiB at load | | as predicted: 8 + 7.75 GB of weights |
+| int8 transformer, weight-only | (9.07 s) | | | NaN | 6.17 / 7.74 GiB | | **invalid: fp16 overflow, see below** |
+| int8 transformer, weight-only + compile | (7.43 s) | | | NaN | 6.17 / 7.74 GiB | | invalid |
+| int8 transformer, dynamic + compile | (6.02 s) | | | NaN | 6.17 / 7.74 GiB | 234 s | invalid; int8 tensor-core matmuls ran on sm75 |
+| 1 GPU: int8 + truncated text encoder | (8.41 s) | | | NaN | 13.14 / – GiB | | invalid; fits on one T4 |
+| 1 GPU: int8 + truncated text encoder + compile | (7.24 s) | | | NaN | 13.14 / – GiB | 60.8 s | invalid |
+| 1 GPU: int8 everything + truncated + compile | (7.40 s) | | | NaN | 9.53 / – GiB | 32.3 s | invalid |
+
+**Every int8 run produced NaN images**, and the quality check flagged all of them. The cause is how torchao's
+per-row int8 kernels apply scales, combined with fp16:
+
+- weight-only computes `x @ W_int8` first and only then multiplies by the weight scale. The intermediate is
+  ~127/max|w| times the real output, often more than 1000x, so it overflows fp16's 65504 even when the true output is ~100.
+- dynamic casts the int32 matmul result to the output dtype before applying the weight scale, which overflows the same way.
+
+Both are harmless in bf16, which torchao targets, but a T4 has to run fp16. The fix in `bench.py`:
+
+- weight-only uses per-group scales (group 128), so torchao dequantizes the weight to fp16 before an ordinary matmul.
+- dynamic wraps each int8 Linear with fp32 input and output, so the rescale happens in fp32.
+
+`tests/cpu_tiny_smoke.py` reproduces the overflow on a single fp16 Linear and checks the fix. The int8 timings in
+parentheses come from the broken kernels. They show the potential (int8 dynamic + compile at 1.67x) but will be
+replaced after a re-run.
+
+**What to keep so far**
+
+- `--te-truncate`: identical output, 20% faster text encoding and 1.6 GiB less memory. Use it in every config.
+- `--compile regional`: 10% faster for an ~18 s one-off compile, worth it beyond a few images. max-autotune adds
+  nothing on a T4.
+- Split placement remains the fastest fp16 setup. Offload is a 2.6x slowdown, a last resort for one GPU.
+- int8: pending the fp16-safe re-run. Dynamic int8 is the most promising lead, and an int8 text encoder is what
+  makes one-GPU runs fit.
 
 ## bench.py flags
 

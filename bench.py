@@ -234,11 +234,51 @@ def truncate_text_encoder(te, out_layers) -> int:
     return keep
 
 
+INT8_GROUP = 128
+
+
+class Fp32IO(torch.nn.Module):
+    """Runs the wrapped (int8) Linear with fp32 input/output and casts back to the caller's dtype."""
+
+    def __init__(self, inner):
+        super().__init__()
+        self.inner = inner
+
+    def forward(self, x):
+        return self.inner(x.float()).to(x.dtype)
+
+
 def int8_quantize(module, mode: str):
-    from torchao.quantization import (Int8DynamicActivationInt8WeightConfig, Int8WeightOnlyConfig,
-                                      quantize_)
-    cfg = Int8WeightOnlyConfig() if mode == "weight-only" else Int8DynamicActivationInt8WeightConfig()
-    quantize_(module, cfg)
+    """torchao int8 quantization that is safe in fp16 (T4 has no bf16).
+
+    torchao's per-row int8 kernels overflow fp16 even when the true output is small:
+      * weight-only computes (x @ W_int8) and only then multiplies by the weight scale, so the
+        intermediate is ~127/max|w| (often >1000x) larger than the result;
+      * dynamic casts the int32 matmul result to the output dtype before applying the weight scale.
+    In bf16 (what torchao is tuned for) this is harmless; in fp16 it gives inf/NaN images.
+
+    weight-only: per-group scales (group 128). torchao then dequantizes the weight to fp16 first
+                 and does a normal fp16 matmul, so nothing is ever scaled up.
+    dynamic:     torchao int8 x int8 matmul (int8 tensor cores), but each quantized Linear gets
+                 fp32 input/output so the rescale happens in fp32; the result is cast back to fp16.
+    """
+    from torchao.quantization import Int8DynamicActivationInt8WeightConfig, Int8WeightOnlyConfig, quantize_
+    from torchao.quantization.granularity import PerGroup
+
+    def eligible(m, fqn=""):
+        # int8 matmul wants dims that are multiples of 8; per-group needs in_features % 128 == 0
+        return (isinstance(m, torch.nn.Linear) and m.in_features % INT8_GROUP == 0
+                and m.out_features % 8 == 0)
+
+    if mode == "weight-only":
+        quantize_(module, Int8WeightOnlyConfig(granularity=PerGroup(INT8_GROUP)), filter_fn=eligible)
+    else:
+        names = [n for n, m in module.named_modules() if eligible(m)]
+        quantize_(module, Int8DynamicActivationInt8WeightConfig(), filter_fn=eligible)
+        for name in names:
+            parent_name, _, child = name.rpartition(".")
+            parent = module.get_submodule(parent_name) if parent_name else module
+            setattr(parent, child, Fp32IO(getattr(parent, child)))
     return module
 
 
