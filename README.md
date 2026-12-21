@@ -29,6 +29,9 @@ Hugging Face diffusers' `Flux2KleinPipeline`, on Kaggle's free **2x NVIDIA T4** 
    - print a summary table and write `/kaggle/working/results.zip`
 5. Download `results.zip` from the notebook's **Output** tab.
 
+`kaggle_sweep.ipynb` works the same way and runs the optimization sweep from `sweep.py`: 12 configurations of the
+distilled model, each in a fresh process. It takes about 1 to 1.5 hours and resumes if interrupted.
+
 Model weights are cached in `/tmp/hf_cache` (~16 GB per variant) so they don't count against
 `/kaggle/working`'s output limit. The models are Apache-2.0 and not gated, so no HF token is needed.
 Expect the base baseline to take on the order of an hour; the distilled one takes minutes.
@@ -44,8 +47,47 @@ In a notebook cell (after the install cell):
 !python bench.py --variant distilled --placement offload                # one GPU: diffusers model CPU offload
 !python bench.py --variant distilled --te-truncate --int8 transformer --int8-mode weight-only
 !python bench.py --variant base --te-dtype bf16 --vae-dtype fp32        # fallback if fp16 produces NaN/black images
-!python summarize.py /kaggle/working/results
+!python sweep.py --list                                                # the predefined optimization sweep
+!python sweep.py --only compile int8-tr-wo-compile --out /kaggle/working/results
+!python summarize.py /kaggle/working/results                            # table + speedup + PSNR vs baseline
 ```
+
+## Results (Kaggle, 2x Tesla T4)
+
+Environment: Python 3.13, torch 2.11.0+cu130, diffusers 0.43.0, transformers 5.27.1. Each T4 reports
+14.56 GiB. SDPA runs the memory-efficient kernel, because FlashAttention and cuDNN attention are unavailable on sm75.
+All runs use fp16, text encoder on cuda:1, transformer and VAE on cuda:0, 1024x1024, 3 warm-ups and 10 timed runs.
+
+### Baselines
+
+| Model | Steps | Text | Denoise | VAE | **Total (median)** | Total (p90) | Per step | Peak cuda:0 / cuda:1 |
+|---|---|---|---|---|---|---|---|---|
+| FLUX.2 klein 4B (distilled) | 4 | 0.29 s | 10.11 s | 0.91 s | **11.33 s** | 11.80 s | 2.53 s | 9.78 / 7.74 GiB |
+| FLUX.2 klein base 4B | 50 (CFG 4.0) | 0.52 s | 246.97 s | 0.90 s | **248.41 s** | 248.91 s | 4.94 s | 9.78 / 7.74 GiB |
+
+- **The transformer dominates.** One transformer pass at 1024² (4096 image tokens + 512 text tokens) takes about 2.5 s
+  on a T4. The base model needs two passes per step because of CFG, so it runs at 4.94 s/step. Denoising is 89% of
+  the distilled model's latency and 99% of the base model's.
+- **Text encoding is cheap in time but expensive in memory.** It takes 0.3 s but holds 7.5 GiB on its own GPU.
+- **fp16 is safe for this model.** No NaN or black images appeared in any run. The prompt embeddings peak at exactly
+  16384, which comes from the chat-template token that every prompt shares, leaving 4x headroom below fp16's 65504 limit.
+- **Run-to-run spread:** distilled runs varied ±5% (10.8 to 11.9 s), most likely from T4 clock throttling. Base runs
+  stayed within 0.4%.
+
+| Distilled, 4 steps | Base, 50 steps |
+|---|---|
+| ![distilled](docs/distilled_4step_1024.jpg) | ![base](docs/base_50step_1024.jpg) |
+
+Prompts 0 to 4 with seeds 0 to 4 (see `PROMPTS` in `bench.py`), downscaled.
+
+### Optimization sweep (distilled, 4 steps, 1024²)
+
+Run `kaggle_sweep.ipynb` (or `python sweep.py --out results`). Results are pending and will be added here.
+Speedup is measured against the fp16 split baseline, and PSNR compares each image with the baseline image for the same prompt and seed.
+
+| Config | Total (median) | Speedup | PSNR vs fp16 | Peak cuda:0 / cuda:1 | Notes |
+|---|---|---|---|---|---|
+| baseline (split, fp16) | 11.33 s | 1.00x | reference | 9.78 / 7.74 GiB | |
 
 ## bench.py flags
 

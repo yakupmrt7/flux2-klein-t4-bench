@@ -132,6 +132,8 @@ def parse_args(argv=None) -> argparse.Namespace:
             parts.append(f"vae-{args.vae_dtype}")
         if args.compile != "off":
             parts.append(f"compile-{args.compile}")
+            if args.compile_mode != "default":
+                parts.append(args.compile_mode)
         if args.int8 != "none":
             parts.append(f"int8-{args.int8}-{args.int8_mode}")
         if args.te_truncate:
